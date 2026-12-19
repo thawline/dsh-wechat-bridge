@@ -6,15 +6,27 @@
 
 **不注入、不 hook、不改微信。**
 - 收消息：读微信 4.x 的本地 SQLite 数据库（只读，要求微信处于登录状态）
-- 发消息：Windows UI Automation + 剪贴板，驱动微信窗口真的去打字、真的去粘贴图片
+- 发消息：先检查 UI Automation 控件，必要时等电脑空闲，再用 Windows 本地 OCR、鼠标、键盘和剪贴板操作微信
 
 所以它用的是**你自己的微信号**，不是机器人。朋友收到的，就是你本人在说话。
+
+## 1.4.1 发送方式
+
+DSH 仍然只负责交付目标会话和回复内容。桥接在本机核对窗口、执行一步、检查结果。保留原来的 HTTP 接口，不需要 Skydive 账号、MCP 服务或额外的大模型。发送时的屏幕识别在内存中完成，不向模型上传桌面。收到的图片仍按原有看图设置处理。
+
+- 默认优先后台。只有当前聊天的输入框和发送按钮都开放了所需控件，才可以不动鼠标发送文字。只要已尝试写入就不会切到另一种方式再发。
+- 需要前台时，默认等键鼠空闲 4 秒。先检查当前聊天，再找列表或搜索中的精确名称，最后独立核对聊天标题。请给同名联系人设不同备注。窗口需已登录，可最小化，不能只剩托盘图标。请展开左侧聊天列表。
+- 前台需要简体中文 Windows OCR、Pillow、numpy、pywin32、psutil，以及 winsdk 或对应的 PyWinRT 包。建议使用仓库发布的 Python 3.12 环境。Windows 显示缩放、微信版本、字体、主题与特殊字符都可能导致识别失败。
+- 检测到已有草稿、鼠标键盘介入、窗口移动或焦点丢失就停止。已经粘贴的草稿可能保留，请自行核对。前台暂用剪贴板，尽量还原纯文字或位图，无法完整保留所有富文本格式。与其他程序共用剪贴板时请注意。
+- 每段文字和每张图只尝试提交一次。文字会先回读草稿。用目标会话新增的本人消息确认提交，图片按新增的本人图片记录确认。**本地确认不能证明对方已经收到**。结果未知或部分成功时不重发，请先看微信再决定是否补发。
+- 不同人共用 DSH 会话时会排队。待发队列在内存中，重启会清空。等待键鼠空闲超过 3 分钟取消旧任务。切换总开关、试运行、操作模式或发送键会取消尚未提交的任务。已发出的消息无法撤回。
+- 升级时一起更新宿主和 Python 桥接，重启 DSH 后生效。旧版的启动问候和根据最近会话文件猜收件人的兜底已移除。先开试运行核对日志。需要真发测试时关闭试运行并保存，测试按钮只发给文件传输助手。
 
 ## 它长什么样
 
 ```
 微信 ──读本地库──> 插件里的 Python 桥接 ──POST /dsh-wechat-bridge/receive──> DSH 会话
-      <──UIA 发送── 插件里的 Python 桥接 <──GET /dsh-wechat-bridge/outbox──  DSH 会话
+      <──本机发送── 插件里的 Python 桥接 <──GET /dsh-wechat-bridge/outbox──  DSH 会话
 ```
 
 宿主半边管会话绑定、权限、队列；Python 半边管读库、发送、日记。中间走本机 HTTP。
@@ -116,7 +128,10 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 | 项 | 默认 | 说明 |
 | --- | --- | --- |
 | 总开关 | 关 | 关着 = 一句都不发 |
-| 试运行 | 开 | 开着 = 只在日志里记「该发什么」，不真发 |
+| 试运行 | 开 | 只记日志，手动测试和用量回复也不发送 |
+| 操作模式 | auto | auto 优先后台，quiet 只用后台控件，foreground 等空闲后用前台键鼠 |
+| 空闲秒数 | 4 | 前台接管前等 2 到 60 秒，操作期间检测人工输入 |
+| 发送键 | enter | 选 enter 或 ctrl-enter，须与微信的发送设置一致 |
 | 默认会话 | 空 | 微信来的消息进哪一间 |
 | 单独绑定 | 空 | 一个微信聊天 → 一间会话。聊天那边可填显示名，也可填 wxid / `xxx@chatroom`；「最近来找过的」里点一下就绑上默认会话 |
 | 接口令牌 | 空 | Python 侧请求要带的口令，留空不校验 |
@@ -148,8 +163,9 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 | 方法 | 路径 | 干什么 |
 | --- | --- | --- |
 | POST | `/dsh-wechat-bridge/receive` | 收：`{text, 图片?, 图片类型?, chat, chatId, chatType, sender, senderId}` → 转进会话 |
-| GET | `/dsh-wechat-bridge/outbox` | 发：取走待发队列 |
-| POST | `/dsh-wechat-bridge/outbox/ack` | 发完回报 |
+| GET | `/dsh-wechat-bridge/outbox` | 每次认领一项，携带 id、chat、chatId 和操作设置 |
+| POST | `/dsh-wechat-bridge/outbox/allow` | 提交前再次检查 id 与开关 |
+| POST | `/dsh-wechat-bridge/outbox/ack` | 携带原 id 和结果，只有尚未操作时的空闲等待可以重新排队 |
 | GET | `/dsh-wechat-bridge/state` | 状态、配置、会话、日志 |
 | POST | `/dsh-wechat-bridge/save` | 存配置 |
 | POST | `/dsh-wechat-bridge/test-send` | 真发一条测试句 |
@@ -160,18 +176,17 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 ## 边界与风险
 
 - **图片和表情包会先“看”一眼**：收到图片 / 表情包时，桥接先把文件落盘，宿主用视觉模型写成一句中文描述再转进会话；没配视觉密钥时会标「没看清」，不会挡消息。语音、视频仍然跳过。
-- **发送会抢微信窗口焦点**。正常情况不抢前台，只有发送失败重试时才把微信拉到前面。
+- 真实键鼠和后台控件都存在账号风险。参阅[微信安全中心公告](https://xinwen.bjd.com.cn/content/s6b114699e4b0e42f8f03ae0e.html)。
 - **同一个微信号别同时开两个桥**（比如鲸鲸的桥接），会抢窗口、发送会乱。
 - 微信个人号自动化不是官方接口，**有封号风险**，建议先用小号 / 测试号。
-- 微信升级可能让它失效：`wechatauto` 靠一张按版本号硬编码的地址表找控件树。升级后发不出去先看设置页下面的日志。
+- 微信升级可能改变控件、窗口布局和本地消息记录。定位失败会停止，请看设置页日志。
 - 只在 Windows 上能用（UI Automation 是 Windows 独有的）。
 
 ## 相对原版的改动
 
 原版能跑通，但真天天用就会疼。这一版补的都是那种「用着用着才炸」的地方：
 
-- **同会话发消息不再抢前台**：微信最小化着也能发，不把窗口拉出来、不动鼠标。切会话（私聊↔群）时窗口会短暂露一下，发完自动收回。
-- **输入框防残留**：以前发送失败时字会留在输入框里，下一条回车就把它带出去，同一条消息发两遍。现在发送前先清空，失败时也不再靠真实鼠标点「发送」按钮（那会让鼠标满屏乱飞）。
+- **保护输入框**。无法确认草稿属于当前任务时停止，保留人工输入。
 - **发图以数据库为准**：以前接口说成功、其实没发出去（或者反过来）。现在发完去微信库里查有没有新图片，查到才算成功，避免重复发。
 - **群聊查名修正**：群的昵称查不到时用 `group_name_to_id` 兜底，否则群消息永远查不到（会导致重复发送判断失效）。
 - **一轮里多条回复会拼起来发**：以前同一轮的第二句会覆盖第一句，微信只能收到最后一句。
@@ -179,9 +194,11 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 
 ## 开发自测
 
-改了 `lib/host.js` 或 `lib/client.js` 之后，两个脚本可以直接跑（不用开 DSH，也不碰真实配置 —— 记得把 `DSH_HOME` 指到临时目录）：
+在仓库目录运行以下离线自测。宿主测试必须把 `DSH_HOME` 指向临时目录。
 
 ```powershell
+python -m unittest discover -s tests
+New-Item -ItemType Directory -Force .testhome | Out-Null
 $env:DSH_HOME="$PWD\.testhome"; node _selftest.mjs         # 假 ctx 跑一遍宿主：保存 / 绑定 / 屏蔽 / 两个工具
 $env:DSH_HOME="$PWD\.testhome"; node _selftest_client.mjs  # 假 React 把设置页渲染一遍：加标签、点绑定、轮询不冲掉
 ```
