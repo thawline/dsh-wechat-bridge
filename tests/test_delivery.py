@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
-from delivery import Busy, Stop, Target, deliver, matches, resolve
+from delivery import Busy, Stop, Target, deliver, matches, resolve, split_text
 from wechat_desktop import WeChatDesktop, find_row, same_title
 from windows_input import Session, Clipboard, key_events
 
@@ -44,6 +44,25 @@ class DeliveryTest(TestCase):
         self.assertTrue(result["uncertain"])
         self.assertFalse(result["defer"])
         self.submit.assert_called_once()
+
+    def test_incoming_rose_is_neither_a_skip_nor_a_receipt(self):
+        self.rows = [row(1, "[玫瑰]", who="friend")]
+        reply = "[玫瑰] 收下了，今晚见"
+        self.submit.side_effect = lambda: self.rows.append(row(2, reply))
+        self.assertTrue(self.send([("文本", reply)])["ok"])
+        self.submit.assert_called_once()
+
+    def test_multiline_is_one_submission_and_long_messages_are_bounded(self):
+        reply = ("多行。\n第二段！" * 100).strip()
+        self.assertEqual(list(split_text(reply)), [reply])
+        self.assertEqual(list(split_text("甲" * 1490 + "\n" + "乙" * 30)), ["甲" * 1490, "乙" * 30])
+        self.assertEqual([len(t) for t in split_text("甲" * 3001)], [1500, 1500, 1])
+        self.assertEqual(list(split_text("  \n  ")), [])
+
+    def test_empty_parts_cannot_report_success(self):
+        with self.assertRaises(Stop):
+            self.send([])
+        self.submit.assert_not_called()
 
     def test_old_row_after_empty_observation_is_not_a_receipt(self):
         self.db.get_messages.side_effect = [[], [dict(row(2), create_time=90)]]

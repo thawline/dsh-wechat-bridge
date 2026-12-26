@@ -62,6 +62,21 @@ def normalize(text):
     return str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
+def split_text(text, limit=1500):
+    """Keep ordinary replies intact, prefer a paragraph boundary for long ones."""
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    text = normalize(text)
+    while len(text) > limit:
+        boundary = text.rfind("\n", limit // 2, limit + 1)
+        end = boundary if boundary > 0 else limit
+        part, text = text[:end].strip(), text[end:].lstrip()
+        if part:
+            yield part
+    if text:
+        yield text
+
+
 def matches(rows, me, kind, content):
     # Same-second messages and different DB shards are common. Never count
     # an incoming echo, a substring, or another contact's receipt.
@@ -90,10 +105,12 @@ def confirmed(db, target, me, kind, content, before, since, timeout=9):
         delay = min(1, delay * 1.5)
 
 
-def deliver(db, me, target, parts, desktop, permitted, remember, progress):
+def deliver(db, me, target, parts, desktop, permitted, remember, progress, stage_changed=None):
     """desktop.prepare returns a final guarded click/key action. No automatic replay after it."""
     if not me:
         raise Stop("不能确认当前账号")
+    if not parts:
+        raise Stop("没有可提交的内容")
     count = 0
     attempted = False
     stage = "准备"
@@ -102,11 +119,15 @@ def deliver(db, me, target, parts, desktop, permitted, remember, progress):
             for kind, value in parts:
                 attempted = False
                 stage = "定位"
+                if stage_changed:
+                    stage_changed("定位会话")
                 if not permitted():
                     raise Stop("发送已取消或试运行已开启")
                 action = desktop.prepare(kind, value)
                 stage = "核对草稿"
                 before = matches(db.get_messages(target.username, limit=32), me, kind, value)
+                if stage_changed:
+                    stage_changed("准备提交")
                 if not permitted():
                     raise Stop("发送已取消，未提交当前草稿")
                 stage = "提交"

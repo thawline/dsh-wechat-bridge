@@ -1,6 +1,4 @@
 // 临时自测：假装是 React + 浏览器，把设置页真正渲染一遍，验「单独绑定」「不回谁」
-const 家 = process.env.DSH_HOME
-if (!家) throw new Error('请设 DSH_HOME')
 
 // ---------- 迷你 React ----------
 const 状态 = []
@@ -79,6 +77,14 @@ globalThis.fetch = async (url, opt) => {
     return { json: async () => 服务器 }
   }
   发出去 = { url, 体: JSON.parse((opt && opt.body) || '{}') }
+  if (String(url).endsWith('/outbox/pause')) {
+    服务器 = { ...服务器, 发送模式: '只收不发', 当前发送: null, 配置: { ...服务器.配置, 只收不发: true } }
+    return { json: async () => ({ ok: true, 说: '已暂停' }) }
+  }
+  if (String(url).endsWith('/outbox/review')) {
+    服务器 = { ...服务器, 当前发送: null }
+    return { json: async () => ({ ok: true, 说: '已确认' }) }
+  }
   // 真 /save 会把存下来的配置原样回一份，这里照着演
   服务器 = { ...服务器, 配置: { ...服务器.配置, ...发出去.体 } }
   return { json: async () => ({ ...服务器, ok: true, 说: '保存好了' }) }
@@ -143,6 +149,23 @@ const 文字 = 都(树).map((n) => 绳(n)).join(' | ')
 断言('有「单独绑定」', 文字.includes('单独绑定'), 文字.slice(0, 400))
 断言('默认会话下拉选中了 session-aaa', !!都(树).find((n) => n.type === 'select' && n.props.value === 'session-aaa'), 都(树).filter((n) => n.type === 'select').map((n) => n.props.value))
 
+服务器 = { ...服务器, 发送模式: '逐条确认', 当前发送: { id: 'only-this-id', 文本: '确认预览', chat: '甲', 状态: '待确认', 图片数: 0 } }
+重画()
+await 等()
+树 = 重画()
+断言('显示批准前的正文预览', 都(树).some(n => 绳(n).includes('确认预览')))
+await 找按钮(树, '允许发送本条').props.onClick()
+断言('批准只传任务 ID 和决定', 发出去.体.id === 'only-this-id' && 发出去.体.action === 'approve' && !发出去.体.文本)
+树 = 重画()
+断言('审批后关闭预览', !找按钮(树, '允许发送本条'))
+const 字段 = (树, 标签) => 都(树).find(n => n.props['aria-label'] === 标签)
+字段(树, '点名别名').props.onChange({ target: { value: '小钟，' } })
+树 = 重画()
+断言('输入多个别名时能保留逗号', 字段(树, '点名别名').props.value === '小钟，')
+await 找按钮(树, '暂停发送并清空').props.onClick()
+树 = 重画()
+断言('暂停发送不会冲掉正在修改的配置', 字段(树, '只收不发').props.checked && 字段(树, '点名别名').props.value === '小钟，')
+
 // 3 加一个「不回谁」
 const 屏蔽框 = 找输入(树, '微信名 / 群名')
 断言('屏蔽输入框在', !!屏蔽框, 都(树).filter((n) => n.type === 'input').map((n) => n.props.placeholder))
@@ -189,13 +212,13 @@ const 群A = 都(树).find((n) => n.type === 'button' && 绳(n).includes('群A')
 断言('「最近来找过的」里有群A', !!群A, 都(树).filter((n) => n.type === 'button').map(绳))
 群A.props.onClick()
 树 = 重画()
-const 绑定输入 = 都(树).find((n) => n.type === 'input' && n.props.value === '群A')
+const 绑定输入 = 都(树).find((n) => n.type === 'input' && n.props.value === '1@chatroom')
 断言('群A 出现在绑定行里', !!绑定输入, 都(树).filter((n) => n.type === 'input').map((n) => n.props.value))
 // 再刷新一次，脏数据不能被冲掉
 await 等()
 await 等()
 树 = 重画()
-断言('刷新后绑定行还在', 都(树).some((n) => n.type === 'input' && n.props.value === '群A'), 都(树).filter((n) => n.type === 'input').map((n) => n.props.value))
+断言('刷新后绑定行还在', 都(树).some((n) => n.type === 'input' && n.props.value === '1@chatroom'), 都(树).filter((n) => n.type === 'input').map((n) => n.props.value))
 
 // 8 保存绑定
 const 保存2 = 找按钮(树, '保存设置')
@@ -203,11 +226,11 @@ const 保存2 = 找按钮(树, '保存设置')
 await 等()
 await 等()
 树 = 重画()
-断言('绑定发出去一条：群A', !!发出去 && (发出去.体.绑定 || []).length === 1 && 发出去.体.绑定[0].聊天 === '群A', 发出去 && 发出去.体.绑定)
+断言('绑定发出去一条，使用群 ID', !!发出去 && (发出去.体.绑定 || []).length === 1 && 发出去.体.绑定[0].聊天 === '1@chatroom', 发出去 && 发出去.体.绑定)
 断言('绑定带的会话是默认会话', 发出去.体.绑定[0].会话 === 'session-aaa', 发出去.体.绑定[0])
 
 // 9 半截行：删掉聊天名，保存要被拦
-const 输入们 = 都(树).filter((n) => n.type === 'input' && n.props.value === '群A')
+const 输入们 = 都(树).filter((n) => n.type === 'input' && n.props.value === '1@chatroom')
 输入们[0].props.onChange({ target: { value: '' } })
 树 = 重画()
 const 保存3 = 找按钮(树, '保存设置')

@@ -18,13 +18,11 @@ DSH · 微信桥接（不注入、不修改微信）
 import argparse
 import base64
 import hashlib
-import html
 import json
 import os
 import re
 import sys
 import tempfile
-import shutil
 import threading
 import time
 import traceback
@@ -51,7 +49,9 @@ LOG_PATH = os.path.join(HERE, "bridge.log")
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from delivery import Stop, deliver, resolve
+from delivery import Stop, deliver, resolve, split_text
+from inbound import (FileHelperEchoes, RecentMessages, card_text, clean_text,
+                     mentioned, message_type, precedes, sticker_source, trusted_sticker_url)
 from wechat_desktop import WeChatDesktop
 
 # 可选的小补丁：同目录有 uia_compat.py 就加载（某些微信小版本需要）
@@ -99,36 +99,30 @@ VISION_CACHE = os.path.join(os.path.dirname(INBOUND_DIR), "wechat-vision-cache.j
 HOST_VERSION = (1, 1, 0)
 
 
-def _活跃群列表():
-    """直接从磁盘配置读「活跃群」—— 宿主 /state 里暂时还没这个字段。"""
-    home = os.environ.get("DSH_HOME") or os.path.join(os.path.expanduser("~"), ".dsh")
-    path = os.path.join(home, "wechat-bridge-config.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return [str(x).strip() for x in (data.get("活跃群") or []) if str(x).strip()]
-    except Exception:
-        return []
-
-
 def refresh_config():
     """问宿主要一次配置。设置页改完不用重启桥接。"""
-    global CFG, CFG_TS
+    global CFG, CFG_TS, HOST_VERSION
     r = http_json("/dsh-wechat-bridge/state")
     c = (r or {}).get("配置") if isinstance(r, dict) else None
-    if not isinstance(c, dict):
+    if not isinstance(c, dict) or not r.get("ok"):
+        log("DSH 配置读取失败：", (r.get("说") if isinstance(r, dict) else None) or "请同步更新宿主与桥接")
         return False
     try:
+        version = tuple(int(x) for x in str(r.get("版本") or "1.1.0").split("-")[0].split(".")[:3])
         CFG = {
             "群上下文条数": max(0, min(50, int(c.get("群上下文条数") or 0))),
             "日记": bool(c.get("日记", True)),
             "日记目录": str(c.get("日记目录") or "").strip(),
             "主人": [str(x).strip() for x in (c.get("主人") or []) if str(x).strip()],
             "屏蔽": [str(x).strip() for x in (c.get("屏蔽") or []) if str(x).strip()],
+            "点名别名": [str(x).strip() for x in (c.get("点名别名") or []) if str(x).strip()],
+            "活跃群": [str(x).strip() for x in (c.get("活跃群") or []) if str(x).strip()],
             "群回复间隔秒": max(0.0, float(c.get("群回复间隔秒") or 0)),
             "群每小时上限": max(0.0, float(c.get("群每小时上限") or 0)),
         }
-        CFG["活跃群"] = _活跃群列表()
+        HOST_VERSION = version
+        if not CFG_TS:
+            log("DSH 在线，宿主 v%s" % r.get("版本"))
         CFG_TS = time.time()
         return True
     except Exception as e:
@@ -151,27 +145,33 @@ def parse_args():
     a = p.parse_args()
 
     DSH = str(a.dsh).rstrip("/")
-    TOKEN = str(a.token or "")
+    TOKEN = str(a.token or "").strip()
+    if not TOKEN:
+        from urllib.parse import urlsplit
+        if urlsplit(DSH).hostname in ("127.0.0.1", "localhost", "::1"):
+            try:
+                with open(os.path.join(os.path.dirname(INBOUND_DIR), "wechat-bridge-config.json"),
+                          encoding="utf-8-sig") as f:
+                    TOKEN = str(json.load(f).get("令牌") or "").strip()
+            except (OSError, ValueError, AttributeError):
+                pass
     ONLY_CHATS = [x.strip() for x in str(a.only or "").split(",") if x.strip()]
     ALIASES = [x.strip() for x in str(a.aliases or "").split(",") if x.strip()]
     SEND_ENABLED = not a.no_send
-    SKIP_OLDER = float(a.skip_older or 15.0)
-    POLL_SEC = float(a.poll or 2.0)
+    SKIP_OLDER = max(0., a.skip_older)
+    POLL_SEC = max(.25, a.poll)
     return a
 
 
-# @ 某人时微信会把机器 id 塞进正文，看着像乱码 —— 洗掉
-_MENTION_ID = re.compile(r"wxid_[0-9a-zA-Z_-]+[:：]?")
-_AT_TAG = re.compile(r"@[^\s@]{1,24}\s?")
-
-
-def clean_text(text):
-    t = _MENTION_ID.sub("", text or "")
-    t = _AT_TAG.sub("", t)
-    return " ".join(t.split()).strip()
-
-
 # ---------- HTTP ----------
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
 
 def http_json(path, payload=None, method=None):
     url = DSH + path
@@ -184,18 +184,44 @@ def http_json(path, payload=None, method=None):
         method = method or "POST"
     req = urllib.request.Request(url, data=data, headers=headers, method=method or "GET")
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return json.loads(r.read().decode("utf-8") or "{}")
+        timeout = 2 if path.endswith("/allow") else 120 if path.endswith("/receive") else 15
+        with _local_http.open(req, timeout=timeout) as r:
+            result = json.loads(r.read().decode("utf-8") or "{}")
+            if not isinstance(result, dict):
+                raise ValueError("DSH 返回值不是对象")
+            return result
     except urllib.error.HTTPError as e:
-        return {"ok": False, "说": "HTTP %s" % e.code}
+        hint = "，请检查桥接令牌并重新启动桥接" if e.code == 401 else ""
+        return {"ok": False, "说": "HTTP %s%s" % (e.code, hint)}
     except Exception as e:
         return {"ok": False, "说": str(e)}
+
+
+def readable_image(downloader, username, local_id, folder, shard):
+    """Only try cached versions. Never open a chat to request the original."""
+    for tier in ("best", "thumb"):
+        try:
+            path = downloader.download_image(username, local_id, save_dir=folder,
+                                             tier=tier, shard=shard)
+            if not path or not os.path.isfile(path) or not 0 < os.path.getsize(path) <= 20 * 1024 * 1024:
+                continue
+            with open(path, "rb") as f:
+                header = f.read(12)
+            if (header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a"))
+                    or (header[:4] == b"RIFF" and header[8:] == b"WEBP")):
+                return path
+        except Exception as exc:
+            log("读取微信图片失败", tier, type(exc).__name__)
+    return None
 
 
 def main():
     global HOST_VERSION, ARGS
     ARGS = parse_args()
     log("DSH 地址：", DSH, "｜只收不发：", not SEND_ENABLED)
+    if not ARGS.test_image and not refresh_config():
+        log("未获得入站规则，未启动微信监听")
+        return 2
 
     log("import wechatauto …（第一次会慢）")
     try:
@@ -225,10 +251,10 @@ def main():
         log("  检查：微信登录了吗？微信 → 设置 → 文件管理 → 默认保存位置")
         return 2
     me = getattr(db, "wxid", "")
-    log("当前账号 wxid：", me)
+    self_names = [me]
     try:
         info = db.get_self_info() or {}
-        log("昵称：", info.get("nick_name") or info.get("remark") or "?")
+        self_names.extend((info.get("nick_name"), info.get("remark")))
     except Exception:
         pass
 
@@ -251,7 +277,7 @@ def main():
 
     # ---------- 群回复频率 ----------
 
-    chat_hits = {}      # 群名 -> [时间戳]
+    chat_hits = {}      # 群 ID -> [时间戳]，同名群互不影响
 
     def 频率允许(chat):
         gap = CFG.get("群回复间隔秒") or 0
@@ -261,10 +287,10 @@ def main():
         now = time.time()
         hits = [t for t in chat_hits.get(chat, []) if now - t < 3600]
         if gap and hits and now - hits[-1] < gap:
-            log("群频率：%s 刚回过，%.0f 秒内不再接" % (chat, gap))
+            log("群频率：刚回过，%.0f 秒内不再接" % gap)
             return False
         if per_hour and len(hits) >= per_hour:
-            log("群频率：%s 这一小时已经接了 %d 次，够了" % (chat, len(hits)))
+            log("群频率：这一小时已经接了 %d 次，够了" % len(hits))
             return False
         hits.append(now)
         chat_hits[chat] = hits
@@ -272,23 +298,11 @@ def main():
 
     # ---------- 屏蔽 / 主人 / 日记 / 群上下文 ----------
 
-    def is_blocked(chat, nickname, cid=""):
-        # 屏蔽名单三种写法都认：显示名（群名/昵称）、群里的 wxid、会话 id。
-        # 只认显示名的话，一改备注就漏，所以底层那个码永远多认一份。
-        for b in CFG["屏蔽"]:
-            if b and (b == chat or b == nickname or (cid and b == cid)):
-                return True
-        return False
-
-    def is_master(sender_id, nickname):
-        # 认人看微信里显示的名字（昵称/备注），wxid 也认一份当补充 —— 规矩就这样。
-        for m in CFG["主人"]:
-            if m and (m == sender_id or (nickname and m == nickname)):
-                return True
-        return False
+    def is_blocked(chat, nickname, cid, sender):
+        return any(b and b in (chat, nickname, cid, sender) for b in CFG["屏蔽"])
 
     def diary_path(chat):
-        base = CFG["日记目录"] or os.path.join(os.path.expanduser("~"), ".dsh", "wechat-diary")
+        base = CFG["日记目录"] or os.path.join(os.path.dirname(INBOUND_DIR), "wechat-diary")
         day = time.strftime("%Y-%m-%d")
         safe = re.sub(r'[\\/:*?"<>|\s]+', "_", chat).strip("_")[:60] or "群"
         return os.path.join(base, day, safe + ".md")
@@ -306,33 +320,34 @@ def main():
         except Exception as e:
             log("写日记失败：", repr(e))
 
-    def group_context(username, chat, limit):
+    def group_context(username, chat, limit, current):
         """那群最近在聊什么 —— 拼成一段给模型看。"""
         if limit <= 0:
             return ""
         try:
-            rows = db.get_messages(username, limit=limit + 2)
+            rows = db.get_messages(username, limit=limit + 10)
         except Exception as e:
             log("取群上下文失败：", repr(e))
             return ""
         if not rows:
             return ""
-        try:
-            rows = sorted(rows, key=lambda m: float(m.get("create_time") or 0))
-        except Exception:
-            pass
-        rows = rows[:-1][-limit:]      # 最后一条就是当前这句，去掉
+        rows = [m for m in rows if precedes(m, current)]
+        rows.sort(key=lambda m: (float(m.get("create_time") or 0),
+                                 int(m.get("sort_seq") or 0), int(m.get("local_id") or 0)))
         lines = []
-        for m in rows:
-            if (m.get("type") or "") != "文本":
+        for m in rows[-limit:]:
+            if message_type(m) != "文本":
                 continue
-            txt = clean_text(m.get("content") or "")
-            if not txt or txt.startswith("<"):
+            sid = m.get("sender_username") or ""
+            name = display_name(sid) if sid else ""
+            if is_blocked(chat, name, username, sid):
+                continue
+            txt = clean_text(m.get("content"), sid)
+            if not txt:
                 continue
             ts = float(m.get("create_time") or 0)
             t = time.strftime("%H:%M", time.localtime(ts)) if ts else "??:??"
-            sid = m.get("sender_username") or ""
-            lines.append("[%s] %s：%s" % (t, display_name(sid) or "某人", txt))
+            lines.append("[%s] %s：%s" % (t, name or "某人", txt))
         if not lines:
             return ""
         return "（「%s」刚才在聊：\n%s\n）\n" % (chat, "\n".join(lines))
@@ -368,7 +383,7 @@ def main():
 
         dbs = []
         try:
-            base = os.path.join(os.path.expanduser("~"), ".dsh", "profiles")
+            base = os.path.join(os.path.dirname(INBOUND_DIR), "profiles")
             dbs += glob.glob(os.path.join(base, "*", "node_modules", "dsh-meme", "memes", "*", "index.db"))
         except Exception:
             pass
@@ -451,36 +466,7 @@ def main():
 
     # ---------- 发：从 DSH 取队列，用 UIA 发出去 ----------
 
-    # 刚发出去的消息：同一个微信号，自己发的都会进库 ——
-    # 靠这个列表把「我们发的」跟「主人自己在手机上打的」区分开，不然会自问自答。
-    recently_sent = []
-    # 上一次往外发的时间。文件传输助手发完立刻会被读回来，几秒内一律不看（防回环的兜底）
-    STATE = {"last_send": 0.0}
-
-    def 拆条(text: str, 上限: int = 26):
-        """把一段话拆成几条短消息：先按换行分段，长段再按句子拆。"""
-        out = []
-        for 段 in re.split(r"\n+", str(text or "")):
-            段 = 段.strip()
-            if not 段:
-                continue
-            if len(段) <= 上限:
-                out.append(段)
-                continue
-            句们 = re.split(r"(?<=[。！？!?…])", 段)
-            cur = ""
-            for 句 in 句们:
-                if not 句:
-                    continue
-                if len(cur) + len(句) <= 上限:
-                    cur += 句
-                else:
-                    if cur.strip():
-                        out.append(cur.strip())
-                    cur = 句
-            if cur.strip():
-                out.append(cur.strip())
-        return out or [str(text or "").strip()]
+    echoes = FileHelperEchoes()
 
     def _localize_image(p):
         """正文 markdown 里的本机 HTTP 图（表情包服务等）先落成本地文件，再交给微信发。"""
@@ -490,7 +476,7 @@ def main():
 
         u = urlparse(p)
         if (u.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
-            log("⚠ 不是本机的图，跳过：", p)
+            log("⚠ 已跳过非本机图片")
             return None
         ext = os.path.splitext(u.path)[1].lower()
         if ext not in (".gif", ".png", ".jpg", ".jpeg", ".webp"):
@@ -499,11 +485,14 @@ def main():
         try:
             fd, tmp = tempfile.mkstemp(suffix=ext, prefix="wxbridge_")
             os.close(fd)
-            with urllib.request.urlopen(p, timeout=15) as r, open(tmp, "wb") as f:
-                shutil.copyfileobj(r, f)
+            with _local_http.open(p, timeout=15) as r, open(tmp, "wb") as f:
+                data = r.read(20 * 1024 * 1024 + 1)
+                if len(data) > 20 * 1024 * 1024:
+                    raise ValueError("图片过大")
+                f.write(data)
             return tmp
         except Exception as e:
-            log("⚠ 图下载失败：", p, repr(e))
+            log("⚠ 图下载失败：", type(e).__name__)
             try:
                 if tmp:
                     os.unlink(tmp)
@@ -514,7 +503,8 @@ def main():
     def send_one(item):
         text = str(item.get("text") or "").strip()
         chat = str(item.get("chat") or "").strip()
-        images = [str(p) for p in (item.get("images") or []) if p]
+        allow_local = item.get("allowLocalImages") is not False
+        images = [str(p) for p in (item.get("images") or []) if p] if allow_local else []
 
         # 正文里的 [表情: 描述] 换成真图片（表情库里有就发图，没有就保持原样）
         表情图 = []
@@ -538,7 +528,8 @@ def main():
                 return ""
             return m.group(0)
 
-        text = re.sub(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", _摘图, text).strip()
+        if allow_local:
+            text = re.sub(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", _摘图, text).strip()
 
         if not text and not images:
             return {"ok": False, "说": "空消息"}
@@ -549,8 +540,8 @@ def main():
         临时图 = []
         try:
             target = resolve(db, chat, str(item.get("chatId") or "").strip())
-            parts = [("文本", t) for t in 拆条(text)] if text else []
-            for source in images:
+            parts = [("文本", t) for t in split_text(text)]
+            for source in dict.fromkeys(images):
                 path = _localize_image(source)
                 if not path:
                     raise Stop("图片不可用，未开始发送")
@@ -558,23 +549,25 @@ def main():
                     临时图.append(path)
                 parts.append(("图片", path))
 
+            status = {"id": item["id"], "stage": "定位会话", "done": 0, "total": len(parts)}
+
             def permitted():
                 # 试运行、停用或任务过期时连最后一次提交也要拦住。
-                return bool(http_json("/dsh-wechat-bridge/outbox/allow", {"id": item["id"]}).get("ok"))
+                return http_json("/dsh-wechat-bridge/outbox/allow", status).get("ok") is True
 
             def remember(kind, value):
                 if target.username == "filehelper":
-                    STATE["last_send"] = time.time()
-                    if kind == "文本":
-                        recently_sent.append((clean_text(value), time.time()))
-                        del recently_sent[:-100]
+                    echoes.remember(kind, value)
 
             def progress(done, total):
+                status.update(done=done, stage="定位会话")
                 log("微信本地已确认 %s/%s" % (done, total))
 
             desktop = WeChatDesktop(target, item.get("mode", "auto"),
                                     item.get("idle", 4), item.get("key", "enter"), log)
-            return deliver(db, me, target, parts, desktop, permitted, remember, progress)
+            desktop.permitted = permitted
+            return deliver(db, me, target, parts, desktop, permitted, remember, progress,
+                           stage_changed=lambda stage: status.update(stage=stage))
         except Exception as exc:
             return {"ok": False, "说": str(exc) if isinstance(exc, Stop) else type(exc).__name__}
         finally:
@@ -613,11 +606,11 @@ def main():
     # ---------- 收：监听数据库新消息 ----------
 
     START_TS = time.time()
-    seen = set()
+    seen = RecentMessages()
 
     # ---------- 收：图片 / 表情包落盘 ----------
 
-    媒体 = {"下载器": None, "导入失败": False}
+    媒体 = {"下载器": None}
 
     def _图片后缀(data):
         if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
@@ -630,21 +623,19 @@ def main():
             return "webp"
         return ""
 
+    class StickerRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if trusted_sticker_url(newurl):
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+            return None
+
     def _保存表情包(raw):
         """表情包 = 一条 <emoji cdnurl="...">。cdnurl 是明文，直接下，不用解密。"""
         try:
-            text = html.unescape(raw or "")
-            # 微信 4.x 的 XML 属性会带空格：cdnurl = "..." / md5 = "..."
-            url = ""
-            for attr in ("cdnurl", "thumburl"):
-                m = re.search(r'%s\s*=\s*["\']([^"\']+)["\']' % attr, text)
-                if m and m.group(1).strip().startswith(("http://", "https://")):
-                    url = m.group(1).strip()
-                    break
-            if not url:
+            source = sticker_source(raw)
+            if not source:
                 return None
-            md5 = re.search(r'md5\s*=\s*["\']([^"\']+)["\']', text)
-            key = (md5.group(1) if md5 else hashlib.md5(url.encode("utf-8")).hexdigest()).lower()
+            url, key = source
             folder = os.path.join(INBOUND_DIR, "stickers")
             os.makedirs(folder, exist_ok=True)
             for ext in ("gif", "png", "jpg", "webp"):
@@ -652,7 +643,7 @@ def main():
                 if os.path.isfile(p) and os.path.getsize(p) > 0:
                     return p
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with urllib.request.build_opener(StickerRedirect()).open(req, timeout=30) as r:
                 data = r.read(8 * 1024 * 1024 + 1)
             if not data or len(data) > 8 * 1024 * 1024:
                 return None
@@ -662,16 +653,14 @@ def main():
             p = os.path.join(folder, key + "." + ext)
             with open(p, "wb") as f:
                 f.write(data)
-            log("表情包落盘：%s（%d KB）" % (p, len(data) // 1024))
+            log("表情包落盘（%d KB）" % (len(data) // 1024))
             return p
         except Exception as e:
-            log("表情包落盘失败：", repr(e))
+            log("表情包落盘失败：", type(e).__name__)
             return None
 
     def _保存图片(msg, username):
         """普通图片：本地 .dat 解密。wechatauto 的 MediaDownloader 会处理 wxgf。"""
-        if 媒体["导入失败"]:
-            return None
         try:
             if 媒体["下载器"] is None:
                 from wechatauto.media import MediaDownloader
@@ -682,13 +671,7 @@ def main():
             local_id = int(msg.get("local_id") or 0)
             if not local_id:
                 return None
-            p = 媒体["下载器"].download_image(
-                username, local_id, save_dir=folder, tier="best", shard=msg.get("shard")
-            )
-            if p and os.path.isfile(p) and os.path.getsize(p) > 0:
-                log("图片落盘：%s" % p)
-                return p
-            return None
+            return readable_image(媒体["下载器"], username, local_id, folder, msg.get("shard"))
         except Exception as e:
             log("图片落盘失败：", repr(e))
             return None
@@ -846,8 +829,16 @@ def main():
             username = msg.get("username") or ""
             if not username:
                 return
-            mtype = msg.get("type") or ""
+            sender = msg.get("sender_username") or ""
+            if me and sender == me and username != "filehelper":
+                return
+            create_time = float(msg.get("create_time") or 0)
+            if create_time and create_time < START_TS - SKIP_OLDER:
+                return
+            is_group = username.endswith("@chatroom")
+            mtype = message_type(msg)
             raw = msg.get("content") or ""
+            wake_text = ""
             图片待下 = ""
             图片类型 = ""
             if mtype == "图片":
@@ -858,59 +849,28 @@ def main():
                 content = "（发来一个表情包）"
                 图片类型 = "表情包"
                 图片待下 = "表情包"
-            elif mtype in ("文本", "文件/链接/卡片"):
-                content = clean_text(raw)
-                if mtype == "文件/链接/卡片":
-                    # 卡片 / 引用消息：正文在 <title>，被引用的那句在 <refermsg><content>
-                    mt = re.search(r"<title>(.*?)</title>", raw, re.S)
-                    body = clean_text(html.unescape(mt.group(1))) if mt else ""
-                    mr = re.search(r"<refermsg>.*?<content>(.*?)</content>", raw, re.S)
-                    if mr:
-                        quoted = clean_text(html.unescape(mr.group(1)))
-                        content = (f"（引用：{quoted}）{body}" if quoted else body).strip()
-                    else:
-                        content = body
+            elif mtype == "文本":
+                content = wake_text = clean_text(raw, sender if is_group else "")
+            elif mtype == "文件/链接/卡片":
+                content, wake_text = card_text(clean_text(raw, sender if is_group else ""))
             else:
                 return
-            if not content or content.startswith("<"):
+            if not content or seen.duplicate(msg):
                 return
-            sender = msg.get("sender_username") or ""
-            if me and sender == me:
-                # 自己发的：绝大多数是主人在电脑/手机上打字，不该回环。
-                # 例外是「文件传输助手」—— 那是他给自己留的入口，可以当对话窗用；
-                # 但我们自己刚发出去的那几条要跳过，否则会自问自答。
-                if str(username) != "filehelper":
-                    return
-                now = time.time()
-                # 兜底：刚往外发完的这十几秒，文件传输助手里冒出来的都不当输入
-                if now - STATE["last_send"] < 12:
-                    return
-                if any(content == t and now - ts < 120 for (t, ts) in recently_sent):
-                    return
-            create_time = float(msg.get("create_time") or 0)
-            if create_time and create_time < START_TS - SKIP_OLDER:
-                return              # 启动之前的旧消息
+            if username == "filehelper" and echoes.consume(mtype, content, create_time):
+                return
 
             chat = display_name(username) or username
-            if ONLY_CHATS and chat not in ONLY_CHATS:
+            if ONLY_CHATS and chat not in ONLY_CHATS and username not in ONLY_CHATS:
                 return
-
-            key = "%s|%s|%s|%s" % (username, sender, create_time, (raw or content)[:60])
-            if key in seen:
-                return
-            seen.add(key)
-            if len(seen) > 2000:
-                seen.clear()
 
             nickname = ""
             try:
                 nickname = db.get_nickname(sender) or ""
             except Exception:
                 pass
-            is_group = str(username).endswith("@chatroom")
-
             # 屏蔽名单：微信运动之类，既不读也不回，日记也不记
-            if is_blocked(chat, nickname, username):
+            if is_blocked(chat, nickname, username, sender):
                 return
 
             # 群聊记日记 —— 不管点没点名都记，这是「群里的记忆」
@@ -920,18 +880,20 @@ def main():
             # 群里：点名 / 主人说话 / 活跃群 才进 DSH（不然每个群都在刷屏）
             at_me = False
             if is_group:
-                at_me = any(a in raw for a in ALIASES)
-                called = (
-                    at_me
-                    or is_master(sender, nickname)
-                    or chat in CFG.get("活跃群", [])
-                )
-                if not called:
-                    return
-                # 主人说话和点名都必进，只有普通群友的闲聊才吃频率闸
-                if not at_me and not is_master(sender, nickname) and not 频率允许(chat):
-                    return
-                prefix = group_context(username, chat, CFG["群上下文条数"])
+                at_me = mentioned(wake_text, self_names + CFG.get("点名别名", []), ALIASES)
+                active = CFG.get("活跃群", [])
+                # 和宿主一致，只有发送者 ID 能豁免点名和群频率限制。
+                if not at_me and not (sender and sender in CFG["主人"]):
+                    if chat not in active and username not in active:
+                        return
+                    if not 频率允许(username):
+                        return
+                try:
+                    prefix = group_context(username, chat, CFG["群上下文条数"], msg)
+                except Exception as exc:
+                    # A malformed historical row must not swallow a fresh message.
+                    log("群上下文不可用，转入当前消息：", type(exc).__name__)
+                    prefix = ""
                 hint = (
                     "（这条点名了你，必须回。）"
                     if at_me
@@ -958,15 +920,15 @@ def main():
                 "chatType": "group" if is_group else "private",
                 "sender": nickname or ("群里的人" if is_group else "对方"),
                 "senderId": sender,
-                "atMe": True if not is_group else at_me,
+                "atMe": at_me,
                 "图片": 图片路径,
                 "图片类型": 图片类型,
             })
             if r.get("ok"):
-                log("→ DSH（at=%s，图=%d）：%s ｜ %s ｜ raw=%s" % (
-                    at_me, len(图片路径), chat, content[:40], raw[:80]))
+                log("→ DSH（%s，at=%s，图=%d，%d 字）" % (
+                    mtype, at_me, len(图片路径), len(content)))
             else:
-                log("⚠ DSH 没收下：%s ｜ %s" % (r.get("说"), content[:40]))
+                log("⚠ DSH 没收下（%s，%d 字）：%s" % (mtype, len(content), r.get("说")))
         except Exception:
             log("处理消息出错：", traceback.format_exc(limit=2))
 
@@ -986,10 +948,9 @@ def main():
 
     threading.Thread(target=outbox_loop, daemon=True).start()
 
-    refresh_config()
-    log("配置：群上下文 %d 条｜日记 %s｜主人 %s｜屏蔽 %d 个" % (
+    log("配置：群上下文 %d 条｜日记 %s｜主人 %d 个｜屏蔽 %d 个" % (
         CFG["群上下文条数"], "开" if CFG["日记"] else "关",
-        "/".join(CFG["主人"]) or "（没设）", len(CFG["屏蔽"])))
+        len(CFG["主人"]), len(CFG["屏蔽"])))
 
     def config_loop():
         while True:
@@ -997,20 +958,6 @@ def main():
             refresh_config()
 
     threading.Thread(target=config_loop, daemon=True).start()
-
-    st = http_json("/dsh-wechat-bridge/state")
-    if st.get("ok"):
-        try:
-            段 = [int(x) for x in str(st.get("版本") or "1.1.0").split(".")[:3]]
-            while len(段) < 3:
-                段.append(0)
-            HOST_VERSION = tuple(段)
-        except Exception:
-            HOST_VERSION = (1, 1, 0)
-        log("DSH 在线，绑定 %s 条｜宿主 v%s" % (
-            len(st.get("绑定情况") or []), ".".join(str(x) for x in HOST_VERSION)))
-    else:
-        log("⚠ DSH 没应答：%s" % st.get("说"))
 
     log("桥接已就绪。Ctrl+C 停。")
 

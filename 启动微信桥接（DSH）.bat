@@ -3,18 +3,17 @@ chcp 65001 >nul 2>nul
 cd /d "%~dp0"
 title DSH - WeChat bridge
 
-rem ---- 用 whale-girl 自带的 Python（依赖全在里面，不用另装）----
-rem 把下面的路径改成你机器上 whale-girl 目录的实际位置
-set "WG=%~dp0..\whale-runtime"
-set "PY=%WG%\runtime\python\python.exe"
+setlocal
+if not defined DSH_HOME set "DSH_HOME=%USERPROFILE%\.dsh"
+set "PY=%DSH_BRIDGE_PYTHON%"
+if not defined PY set "PY=%DSH_HOME%\wechat-bridge-venv\Scripts\python.exe"
+if not exist "%PY%" set "PY=%DSH_HOME%\wechat-bridge-runtime\python\python.exe"
+if not exist "%PY%" set "PY=%~dp0..\whale-runtime\runtime\python\python.exe"
 
 if not exist "%PY%" (
   echo.
-  echo   [!] 找不到 whale-girl 的 Python：
-  echo       %PY%
-  echo.
-  echo   把本文件里的 WG= 那行改成 whale-girl 目录的实际路径，
-  echo   同时把 bridge\config.json 里的 whale_root 改成一样的。
+  echo   [!] 未找到桥接环境。请在 DSH 设置里装依赖，
+  echo   或将 DSH_BRIDGE_PYTHON 设为已安装依赖的 python.exe 路径。
   echo.
   pause
   exit /b 1
@@ -40,7 +39,7 @@ echo   Press Ctrl+C to stop.
 echo.
 echo   ------------------------ log ------------------------
 
-"%PY%" "%~dp0bridge\wechat_bridge.py"
+"%PY%" "%~dp0bridge\wechat_bridge.py" %*
 
 echo.
 echo Bridge exited with code %ERRORLEVEL%.

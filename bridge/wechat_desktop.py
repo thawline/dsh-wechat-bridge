@@ -7,6 +7,10 @@ from delivery import Stop, normalize
 from windows_input import Session
 
 
+class LayoutMismatch(Stop):
+    """The expected chat is not visible yet. Only observation can be retried."""
+
+
 def bitmap(path):
     from PIL import Image
     with Image.open(path) as im:
@@ -87,12 +91,12 @@ def split_panes(image, scale, sidebar_only=False):
     w, h = image.size
     px = np.asarray(image.convert("L"), dtype=np.int16)
     if w < 530 * scale or h < 400 * scale:
-        raise Stop("请展开微信主窗口的聊天列表")
+        raise LayoutMismatch("请展开微信主窗口的聊天列表")
     def boundary(area, lo, hi, label):
         scores = (np.abs(np.diff(area, axis=0)) > 3).mean(axis=1)
         peaks = [i + 1 for i in np.flatnonzero(scores > .78) if lo <= i+1 <= hi]
         if not peaks or peaks[-1]-peaks[0] > 6*scale:
-            raise Stop("无法唯一定位" + label)
+            raise LayoutMismatch("无法唯一定位" + label)
         return int(peaks[-1])
     split = boundary(px[int(h*.12):int(h*.89)].T, 175*scale, min(w*.65, w-260*scale), "聊天分栏")
     if sidebar_only:
@@ -172,16 +176,24 @@ def search_caret(before, after, scale, split):
             and 10*scale <= change.any(axis=1).sum() <= 24*scale)
 
 
-def editor_state(image, layout, scale):
+def editor_box(image, layout, scale):
+    x, _, y = layout
+    return (x+round(9*scale), y+round(8*scale),
+            image.width-round(18*scale), image.height-round(55*scale))
+
+
+def editor_state(image, layout, scale, *, visible_outside=None):
     """Distinguish the caret in a blank edit area from a nonempty draft."""
     import numpy as np
-    x, _, y = layout
-    area = image.crop((x+round(9*scale), y+round(8*scale),
-                       image.width-round(18*scale), image.height-round(55*scale)))
+    box = editor_box(image, layout, scale)
+    area = image.crop(box)
     a = np.asarray(area.convert("RGB"), dtype=np.int16)
     if min(a.shape[:2]) < 15:
         raise Stop("无法确认输入区域")
     ink = (np.abs(a - np.median(a, axis=(0, 1))) > 40).any(axis=2)
+    if visible_outside:
+        l, t, r, b = visible_outside
+        ink[t-box[1]:b-box[1], l-box[0]:r-box[0]] = False
     cols = np.flatnonzero(ink.any(axis=0))
     if not len(cols):
         return "blank"
@@ -201,20 +213,40 @@ class WeChatDesktop(Session):
 
     def controls(self):
         try:
+            # WeChat 4.2's cold Qt shell only exposes the root. Preserve the
+            # explicit quiet-mode probe in case accessibility is already on.
+            if self.mode == "auto" and self.g.GetClassName(self.hwnd) == "Qt51514QWindowIcon":
+                return None
+            # Patterns returned by UIA must stay in a live apartment until
+            # Invoke completes, including the second lookup before submission.
+            if not getattr(self, "_com", None):
+                import pythoncom
+                pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+                self._com = pythoncom
             return passive_controls(self.hwnd, self.target)
         except Exception:
             return None
 
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if getattr(self, "_com", None):
+                self._com.CoUninitialize()
+                self._com = None
+
     def background(self, field, text):
-        self.check()
+        self.authorize()
         if field.Value != "":
             raise Stop("有草稿或无法读取输入框")
         self.log("使用当前会话的后台控件")
+        self.check()
         field.SetValue(text)
 
         def submit():
             self.check()
             controls = self.controls()
+            self.authorize()
             if not controls or normalize(controls[0].Value) != normalize(text):
                 raise Stop("后台会话或草稿有变化")
             self.check()
@@ -225,7 +257,7 @@ class WeChatDesktop(Session):
         image = self.screenshot()
         layout = split_panes(image, self.scale)
         if not title_ok(image, self.target, self.scale, *layout[:2]):
-            raise Stop("聊天标题不匹配")
+            raise LayoutMismatch("聊天标题不匹配")
         self.check()
         return image, layout
 
@@ -233,6 +265,7 @@ class WeChatDesktop(Session):
         # Never press Enter on a guessed search result. A blinking caret, a
         # unique exact row and an independent title read are all required.
         scale = self.scale
+        self.authorize()
         self.key(17, 70)
         time.sleep(.22)
         before = self.screenshot()
@@ -263,7 +296,7 @@ class WeChatDesktop(Session):
         self.scale = (self.native.GetDpiForWindow(self.hwnd) or 96)/96
         try:
             return self.observed()
-        except Stop:
+        except LayoutMismatch:
             if getattr(self, "located", False):
                 raise
         self.check()
@@ -273,14 +306,52 @@ class WeChatDesktop(Session):
         searching = pos is None
         if searching:
             pos = self.search(split)
+        self.authorize()
         self.click(self.rect[0]+pos[0], self.rect[1]+pos[1], popup=searching)
         for pause in (.25, .35, .55):
             time.sleep(pause)
             try:
                 return self.observed()
-            except Stop:
+            except LayoutMismatch:
                 self.check()
         raise Stop("切换后无法确认收件人，未输入")
+
+    def inspect_editor(self, image, layout):
+        """A floating DSH badge is not a draft. Verify what's behind it, too."""
+        state = editor_state(image, layout, self.scale)
+        if state != "draft":
+            return state
+        box = editor_box(image, layout, self.scale)
+        overlay = self.dsh_overlay(box, self.scale)
+        if not overlay:
+            return state
+        visible = editor_state(image, layout, self.scale, visible_outside=overlay)
+        if visible == "draft":
+            return visible
+        # Never discard orange pixels by color. A real draft (including an
+        # orange emoji) may be hidden behind the badge. Require an independent
+        # client frame with the same geometry, heading and a clean editor.
+        client = self.client_image()
+        error = "DSH 浮窗遮住输入框，无法排除草稿，请把浮窗移开"
+        if client is None or client.size != image.size:
+            raise Stop(error)
+        try:
+            client_layout = split_panes(client, self.scale)
+        except LayoutMismatch:
+            raise Stop(error) from None
+        left, header, _ = layout
+        title = (left, 0, image.width, header)
+        underlying = editor_state(client, layout, self.scale)
+        if (client_layout != layout or image.crop(title).tobytes() != client.crop(title).tobytes()
+                or underlying == "draft"):
+            raise Stop(error)
+        if underlying != visible:
+            return "transition"  # Caret blinked between the two captures.
+        outside = image.crop(box)
+        outside.paste(client.crop(overlay), (overlay[0]-box[0], overlay[1]-box[1]))
+        if outside.tobytes() != client.crop(box).tobytes():
+            raise Stop(error)
+        return visible
 
     def check_text(self, text):
         # Verify clipboard round-trip. Never send if Ctrl+C did not actually copy.
@@ -313,32 +384,37 @@ class WeChatDesktop(Session):
             if controls:
                 return self.background(controls[0], value)
         if self.mode == "quiet":
-            raise Stop("仅后台模式没有可用的当前聊天控件")
+            raise Stop("仅后台模式没有可用的当前聊天控件，微信 4.2 可改用 auto 并展开主窗口")
         data = bitmap(value) if kind == "图片" else value
         image, layout = self.locate()
         self.located = True
         left, _, top = layout
-        if editor_state(image, layout, self.scale) == "draft":
+        if self.inspect_editor(image, layout) == "draft":
             raise Stop("输入框已有草稿，未清空")
+        self.authorize()
         self.click(self.rect[0]+left+75*self.scale, self.rect[1]+top+46*self.scale)
-        for _ in range(10):
+        # A static vertical stroke in a user's draft must not pass as a caret.
+        seen = set()
+        for _ in range(16):
             image = self.screenshot()
-            state = editor_state(image, layout, self.scale)
+            state = self.inspect_editor(image, layout)
             if state == "draft":
                 raise Stop("输入框非空")
-            if state == "caret":
+            if state != "transition":
+                seen.add(state)
+            if seen == {"blank", "caret"}:
                 break
             time.sleep(.09)
         else:
-            raise Stop("未确认输入光标")
+            raise Stop("未确认输入光标闪烁，请检查草稿或移开浮窗")
         image, layout = self.observed()
-        if editor_state(image, layout, self.scale) == "draft":
+        if self.inspect_editor(image, layout) == "draft":
             raise Stop("检测到草稿变化")
         self.paste(data)
         if kind == "图片":
             time.sleep(.4)
         image, layout = self.observed()
-        if editor_state(image, layout, self.scale) != "draft":
+        if self.inspect_editor(image, layout) != "draft":
             raise Stop("未看到粘贴结果")
         if kind == "文本":
             self.check_text(value)
@@ -346,7 +422,9 @@ class WeChatDesktop(Session):
         def submit():
             self.clip.check()
             image, layout = self.observed()
-            if editor_state(image, layout, self.scale) != "draft":
+            if self.inspect_editor(image, layout) != "draft":
                 raise Stop("草稿消失")
+            self.authorize()
+            self.clip.check()
             self.key(*self.send_keys)
         return submit

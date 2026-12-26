@@ -2,7 +2,7 @@
 
 > **这是修改版**：上游是 [Yuuyuko-uu/dsh-wechat-bridge](https://github.com/Yuuyuko-uu/dsh-wechat-bridge)（作者 Yuuyuko-uu，MIT）。本仓库（[thawline/dsh-wechat-bridge](https://github.com/thawline/dsh-wechat-bridge)）在原版基础上补了一批「实际用起来会疼」的地方，具体见文末「相对原版的改动」。
 
-让 DSH 里的 AI 伙伴和微信双向聊天：**你在微信里发的话转进 DSH，伙伴说完一整轮，最后一句（和表情包图片）发回微信。**
+让 DSH 里的 AI 伙伴和微信双向聊天：**你在微信里发的话转进 DSH，伙伴说完一整轮，把属于这一轮的回复和表情包图片发回对应的微信会话。**
 
 **不注入、不 hook、不改微信。**
 - 收消息：读微信 4.x 的本地 SQLite 数据库（只读，要求微信处于登录状态）
@@ -10,7 +10,16 @@
 
 所以它用的是**你自己的微信号**，不是机器人。朋友收到的，就是你本人在说话。
 
-## 1.4.1 发送方式
+## 1.4.2 升级须知
+
+- 一起更新宿主与 Python 桥接并重启 DSH。旧配置保留，空令牌首次加载会自动生成。**主人权限只认发送者 ID**，原来填昵称的请改为对应的微信 ID。不要填群 ID。
+- 先到「设置 → 通到微信 → 环境自检」。它只检查 Python 和依赖，不打开微信、不截屏。若旧运行环境缺少 zstandard 或新版 Pillow，请停止桥接后点「装依赖」。已有 wechatauto 的指定环境和便携环境会尝试用 pip 补齐依赖。便携版缺 pip 时可换用完整环境。
+- 总开关默认关，试运行默认开。真发前可先开「逐条确认」，核对页首显示的聊天 ID、文字和图片数，再允许或跳过。每次批准覆盖这一条回复的所有分段和图片。预览不展示图片内容，表情标记会在执行时匹配本机表情包。
+- 「暂停发送并清空」立即取消未提交任务并保存「只收不发」。已提交部分无法撤回，粘贴过的草稿可能仍在。取消勾选「只收不发」并保存后，会从新消息开始。一次只处理一个收件人，等待确认或空闲满 3 分钟会取消。请留意切换模式时也会取消排队中的微信输入。
+- 微信 4.2.1.57 的 Qt 主窗口可能只提供根节点，自动模式会转入前台检查。「仅后台」不会接管键鼠。Windows 拒绝切前台时请先打开微信主窗口。小型 DSH 浮窗遮住输入框时，桥接会交叉核对微信窗口画面，无法确认时请移开浮窗。窗口截图需 Pillow 11.2.1 或更高。
+- 试运行只记录目标和数量。模拟入站会触发一轮模型调用，但不会发回微信。实际发送测试仅投递到文件传输助手，也受开关、白名单和逐条确认限制。
+
+## 发送方式
 
 DSH 仍然只负责交付目标会话和回复内容。桥接在本机核对窗口、执行一步、检查结果。保留原来的 HTTP 接口，不需要 Skydive 账号、MCP 服务或额外的大模型。发送时的屏幕识别在内存中完成，不向模型上传桌面。收到的图片仍按原有看图设置处理。
 
@@ -45,7 +54,7 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 
 1. **装依赖**：点「装依赖」。有现成的 Python 环境（装好 `wechatauto-replica` 的）就直接填「解释器」路径，不用建虚拟环境；没有就让它用系统 Python（3.10+）建一个。
 2. **启动**：点「启动」，下面会滚日志，看到「桥接已就绪」就成了。
-3. **选会话**：挑一间「默认会话」，打开「总开关」。先留着「试运行」看它记的「该发什么」对不对，再把试运行关掉。
+3. **选会话**：挑一间「默认会话」，打开「总开关」。先留着「试运行」核对日志中的目标和数量，再把试运行关掉。
 
 之后在微信里跟**文件传输助手**说话，就等于跟伙伴说话；别人的私聊、群里的话也会转进来——但**外人只能聊天，动不了电脑**（见下面「权限」）。不想让某个人进来，填「入站白名单」（留空 = 谁都能进）。
 
@@ -67,14 +76,14 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 
 | 谁 | 能干什么 |
 | --- | --- |
-| **主人**（`主人` 里填的 wxid / 昵称） | 什么都能 —— 聊天、读文件、跑命令、改设置 |
+| **主人**（`主人` 里填写的精确发送者 ID） | 什么都能 —— 聊天、读文件、跑命令、改设置 |
 | **别人** | **只能聊天**。这一轮所有工具都会被硬拦（不是靠嘴劝，是在工具执行前直接拒掉） |
 
 实现方式：外部消息进来时，插件给那间会话的 agent 挂一道 `tools.guard`。这一轮如果是外人叫醒的，任何工具调用都会被拒绝，只放行文字回复。这一轮结束闸就抬起来。
 
 所以外人就算在微信里说「帮我删掉 D 盘」，工具层直接拒绝，模型只能回一句「这个我做不了」。
 
-⚠️ 前提是宿主要提供 `tools.guard`（本版本 DSH 有）。没有的话日志会警告一句「这层宿主没有 tools.guard」，那就只剩嘴上约束了。
+启用「外人只能聊天」时，宿主缺少 `tools.guard` 会拒绝转入外人消息。外人轮不会自动读取回复中提到的本地路径和本机图片链接。**工具限制不隔离会话历史**，建议把外部聊天绑定到独立会话，避免模型引用私人上下文。
 
 ## 谁能进来（入站白名单）
 
@@ -99,7 +108,7 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 | **群聊日记** | 群里**所有**消息（不点名的也记）按天写成 markdown |
 | **不回谁（屏蔽）** | 一条一个标签，命中的会话 / 人不回复也不记日记（默认：微信运动、微信团队、微信支付、服务通知、订阅号消息、折叠的群聊） |
 
-群里默认**只有被点名才进来**（正文里有：大肥鱼 / 鲸鲸 / 鲸鱼娘 / 鲸鱼 / 肥鱼），或者**主人说话**。点名规则写死在 `bridge/wechat_bridge.py` 的 `DEFAULT_ALIASES`，想改就改那行。
+群里默认接收主人消息、@ 本账号昵称或 ID、@「点名别名」以及旧唤醒词（大肥鱼、鲸鲸、鲸鱼娘、鲸鱼、肥鱼）。群内显示名不同可在设置里加别名。匹配基于正文，引用和合并转发里的旧内容不算点名。「活跃群」按群名或群 ID 额外接收普通消息，只有这些未点名的普通消息使用群频率限制。
 
 日记存在 `~/.dsh/wechat-diary/<YYYY-MM-DD>/<群名>.md`，一天一个文件，当天追加：
 
@@ -118,25 +127,27 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 
 ## 「文件传输助手」
 
-自己发给自己的消息本来会被跳过（防自问自答），但文件传输助手放行 —— 那是你留给自己的对话窗。两道防回环：
-
-1. 自己刚发出去的几条，按文本比对跳过（比对前先规整空格换行）
-2. 往外发完的 12 秒内，文件传输助手里冒出来的消息一律不读
+普通会话跳过本人发送的消息，文件传输助手例外。桥接为刚提交的每一段记录一次回环。文本在 120 秒内按完整内容匹配，不再丢掉紧随其后的其他文字。图片无法逐张比对内容，12 秒内手动发送的同类图片仍可能被误作回环。
 
 ## 配置项
 
 | 项 | 默认 | 说明 |
 | --- | --- | --- |
 | 总开关 | 关 | 关着 = 一句都不发 |
-| 试运行 | 开 | 只记日志，手动测试和用量回复也不发送 |
+| 试运行 | 开 | 只记录目标和数量，手动测试和用量回复也不发送 |
+| 只收不发 | 关 | 继续向 DSH 转入消息，禁用所有发送 |
+| 逐条确认 | 关 | 仅在真发时要求手动批准每条任务 |
+| 出站白名单 | 空 | 填微信 ID、群 ID、filehelper。有聊天 ID 时只按 ID 匹配，没有时按名称匹配 |
+| 出站文字过滤 | 空 | 正文包含任一词就取消整条消息，含附图 |
+| 点名别名 / 活跃群 | 空 | 多项以逗号分隔 |
 | 操作模式 | auto | auto 优先后台，quiet 只用后台控件，foreground 等空闲后用前台键鼠 |
 | 空闲秒数 | 4 | 前台接管前等 2 到 60 秒，操作期间检测人工输入 |
 | 发送键 | enter | 选 enter 或 ctrl-enter，须与微信的发送设置一致 |
 | 默认会话 | 空 | 微信来的消息进哪一间 |
 | 单独绑定 | 空 | 一个微信聊天 → 一间会话。聊天那边可填显示名，也可填 wxid / `xxx@chatroom`；「最近来找过的」里点一下就绑上默认会话 |
-| 接口令牌 | 空 | Python 侧请求要带的口令，留空不校验 |
+| 接口令牌 | 自动生成 | 清空再保存会更换令牌，需要重新启动桥接 |
 | 解释器 | 空 | 一个装好 `wechatauto-replica` 的 `python.exe`，填了就不用建 venv |
-| 主人 | 空 | wxid 或昵称，逗号分隔 |
+| 主人 | 空 | 仅发送者 ID，逗号分隔 |
 | 外人只能聊天 | 开 | 见上面「权限」 |
 | 群上下文条数 | 6 | |
 | 群回复间隔秒 | 30 | |
@@ -145,7 +156,7 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 | 日记目录 | 空 | 留空 = `~/.dsh/wechat-diary` |
 | 屏蔽 | 见上 | 一行一个 |
 
-配置在 `~/.dsh/wechat-bridge-config.json`，venv 在 `~/.dsh/wechat-bridge-venv`。改完点保存，**桥接 30 秒内自动生效，不用重启**。
+配置在 `~/.dsh/wechat-bridge-config.json`，venv 在 `~/.dsh/wechat-bridge-venv`。入站规则保存后 30 秒内刷新，出站开关立即生效。更换令牌或解释器后需重新启动桥接。
 
 ## 也可以直接说
 
@@ -160,13 +171,19 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 
 ## HTTP 接口
 
+DSH 0.3 的设置、审批、依赖管理和进程控制继续走桌面登录。桥接通过请求头 `x-bridge-token` 或 `Authorization: Bearer …` 访问收发接口。宿主通过环境变量 `DSH_BRIDGE_TOKEN` 传给子进程。手动启动并使用本机 DSH 地址时，也可从配置文件读取。POST 请求使用 `application/json`。请保持 DSH 仅本机可访问，尤其在旧版宿主上。
+
 | 方法 | 路径 | 干什么 |
 | --- | --- | --- |
 | POST | `/dsh-wechat-bridge/receive` | 收：`{text, 图片?, 图片类型?, chat, chatId, chatType, sender, senderId}` → 转进会话 |
 | GET | `/dsh-wechat-bridge/outbox` | 每次认领一项，携带 id、chat、chatId 和操作设置 |
 | POST | `/dsh-wechat-bridge/outbox/allow` | 提交前再次检查 id 与开关 |
 | POST | `/dsh-wechat-bridge/outbox/ack` | 携带原 id 和结果，只有尚未操作时的空闲等待可以重新排队 |
-| GET | `/dsh-wechat-bridge/state` | 状态、配置、会话、日志 |
+| GET | /dsh-wechat-bridge/state | 桌面登录可查看状态、配置、会话和日志，桥接令牌只取必要入站配置 |
+| POST | /dsh-wechat-bridge/send | 凭令牌提交 {聊天, chatId?, 文本, 图片?}，成功只代表入队 |
+| POST | /dsh-wechat-bridge/outbox/review | 设置页提交 {id, action}，action 为 approve 或 skip |
+| POST | /dsh-wechat-bridge/outbox/pause | 启用只收不发并清空队列 |
+| POST | /dsh-wechat-bridge/bridge/doctor | 检查本机环境 |
 | POST | `/dsh-wechat-bridge/save` | 存配置 |
 | POST | `/dsh-wechat-bridge/test-send` | 真发一条测试句 |
 | POST | `/dsh-wechat-bridge/vision-test` | 试看一张本地图片：`{图片, 类型?}` |
@@ -194,16 +211,20 @@ dsh plugin --profile desktop add github:thawline/dsh-wechat-bridge
 
 ## 开发自测
 
-在仓库目录运行以下离线自测。宿主测试必须把 `DSH_HOME` 指向临时目录。
+在仓库目录使用 Node.js 22+ 与 Python 3.10+。要完整执行图像模拟测试，需先装 numpy 和 Pillow。脚本使用临时配置，不连接微信。最后一项用临时回环端口联调 Node 宿主和 Python 请求。
 
 ```powershell
 python -m unittest discover -s tests
-New-Item -ItemType Directory -Force .testhome | Out-Null
-$env:DSH_HOME="$PWD\.testhome"; node _selftest.mjs         # 假 ctx 跑一遍宿主：保存 / 绑定 / 屏蔽 / 两个工具
-$env:DSH_HOME="$PWD\.testhome"; node _selftest_client.mjs  # 假 React 把设置页渲染一遍：加标签、点绑定、轮询不冲掉
+node _selftest.mjs
+node _selftest_client.mjs
+$env:BRIDGE_TEST_PYTHON = (Get-Command python).Source
+node --test tests/test_protocol.mjs
 ```
 
 ## 致谢
+
+- 参考 [Freefall](https://github.com/colonelpanic8/freefall) 及 [Freefall 开源替代实现](https://github.com/walidboulanouar/freefall) 的环境诊断、操作预览、接管中止与执行复核思路。桥接独立运行，无需安装它们或连接远程桌面服务。
+- 感谢 [Issues](https://github.com/thawline/dsh-wechat-bridge/issues) 和 [PR](https://github.com/thawline/dsh-wechat-bridge/pulls) 中提供复现、实测记录和修复建议的用户。
 
 - [`wechatauto-replica`](https://github.com/fanyuantaier/wechatauto-replica) —— 读库解密 + UIA 发送的底座
 

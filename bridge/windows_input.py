@@ -160,7 +160,7 @@ class Session:
         _, _, width, height = self.g.GetClientRect(self.hwnd)
         return x, y, x + width, y + height
 
-    def check(self):
+    def check(self, *, activating=False):
         import win32process
         if time.monotonic() >= self.end:
             raise Stop("操作超时")
@@ -170,13 +170,27 @@ class Session:
             raise Stop("检测到人工操作，已交还控制")
         if any(self.api.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4, 16, 17, 18, 91, 92)):
             raise Stop("鼠标或修饰键正被按住")
+        current = self.g.GetForegroundWindow()
         if self.active:
-            if self.g.GetForegroundWindow() != self.hwnd or self.g.IsIconic(self.hwnd):
+            if current != self.hwnd or self.g.IsIconic(self.hwnd):
                 raise Stop("微信失去前台")
             if self.bounds() != self.rect:
                 raise Stop("微信位置或缩放已变化")
-        elif self.g.GetForegroundWindow() != self.original:
+        elif activating:
+            # Windows may briefly report no foreground window during activation.
+            if current and current not in (self.original, self.hwnd):
+                raise Stop("切换窗口被打断")
+        elif current != self.original:
             raise Stop("用户已切换窗口")
+        return current
+
+    def authorize(self):
+        # The network request itself can take a while. Check user input again
+        # after the response, immediately before touching the desktop.
+        permitted = getattr(self, "permitted", None)
+        if permitted is not None and not permitted():
+            raise Stop("发送已暂停或任务已取消")
+        self.check()
 
     def activate(self):
         if self.active:
@@ -185,22 +199,38 @@ class Session:
         elapsed = (self.api.GetTickCount() - self.stamp()) & 0xffffffff
         if elapsed < self.idle * 1000:
             raise Busy("正在使用键鼠，等待空闲")
-        self.check()
+        self.authorize()
         self.start_mouse = self.mouse
         self.changed = True
         if self.minimized:
             self.g.ShowWindow(self.hwnd, 9)
-        if self.g.GetForegroundWindow() != self.hwnd:
-            if self.g.GetForegroundWindow() != self.original or self.stamp() != self.last:
-                raise Stop("切换窗口被打断")
-            try:
-                self.g.SetForegroundWindow(self.hwnd)
-            except Exception:
-                pass
-        time.sleep(.32)
-        self.rect = self.bounds()
-        self.active = True
-        self.check()
+        # Allow restore animations and delayed foreground grants. Never send
+        # Alt to the user's app or steal focus back once WeChat has lost it.
+        seen = False
+        previous = None
+        requested = False
+        for _ in range(25):
+            current = self.check(activating=True)
+            if current == self.hwnd:
+                seen = True
+                if not self.g.IsIconic(self.hwnd):
+                    rect = self.bounds()
+                    if rect == previous:
+                        self.rect = rect
+                        self.active = True
+                        self.check()
+                        return
+                    previous = rect
+            elif seen:
+                raise Stop("微信失去前台，未继续操作")
+            elif current and not requested:
+                requested = True
+                try:
+                    self.g.SetForegroundWindow(self.hwnd)
+                except Exception:
+                    pass  # Verify via GetForegroundWindow, not the return code.
+            time.sleep(.08)
+        raise Stop("Windows 未将微信稳定切到前台，请先把微信主窗口放在前台")
 
     def inject(self, events):
         self.check()
@@ -234,8 +264,9 @@ class Session:
         time.sleep(.12)
 
     def paste(self, value):
-        self.check()
+        self.authorize()
         self.clip.put(value)
+        self.authorize()
         self.clip.check()
         self.key(17, 86)
         time.sleep(.2)
@@ -246,6 +277,46 @@ class Session:
         from PIL import ImageGrab
         self.check()
         image = ImageGrab.grab(bbox=self.rect, all_screens=True)
+        self.check()
+        return image
+
+    def dsh_overlay(self, editor, scale):
+        """Find a small DSH-owned window above the editor, in client coordinates."""
+        import psutil
+        import win32process
+        import pywintypes
+        x, y = self.rect[:2]
+        left, top, right, bottom = editor
+        hwnd = self.hwnd
+        for _ in range(64):
+            try:
+                hwnd = self.g.GetWindow(hwnd, 3)  # GW_HWNDPREV
+                if not hwnd:
+                    break
+                if not self.g.IsWindowVisible(hwnd) or self.g.IsIconic(hwnd):
+                    continue
+                l, t, r, b = self.g.GetWindowRect(hwnd)
+                if not (0 < r-l <= 160*scale and 0 < b-t <= 90*scale):
+                    continue
+                box = max(l-x, left), max(t-y, top), min(r-x, right), min(b-y, bottom)
+                if not (0 < box[2]-box[0] < (right-left)*.4
+                        and 0 < box[3]-box[1] < (bottom-top)*.6):
+                    continue
+                pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+                if psutil.Process(pid).name().lower() in ("deepseek harness.exe", "dsh.exe"):
+                    return box
+            except (psutil.Error, pywintypes.error):
+                break  # Unknown ownership must not exempt any pixels.
+        return None
+
+    def client_image(self):
+        """Try an independent client-area read. A blank or stale frame is not proof."""
+        from PIL import ImageGrab
+        self.check()
+        try:
+            image = ImageGrab.grab(window=self.hwnd)
+        except (OSError, TypeError):
+            return None  # Older Pillow or a window without a readable DC.
         self.check()
         return image
 
