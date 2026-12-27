@@ -1,12 +1,13 @@
 """Offline listener regressions. Only synthetic messages and fake services."""
 import sys
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
 import wechat_bridge as bridge
-from inbound import (FileHelperEchoes, RecentMessages, card_text, clean_text,
+from inbound import (FileHelperEchoes, RecentMessages, card_text, clean_text, lookup_owners,
                      mentioned, message_type, precedes, sticker_source, trusted_sticker_url)
 
 
@@ -17,6 +18,35 @@ def row(i, text="hi", **fields):
 
 
 class InboundTest(TestCase):
+    def test_owner_names_resolve_both_columns_and_ignore_group_names(self):
+        db = mock.Mock(wxid="wxid_self")
+        db.get_self_info.return_value = {"nick_name": "本人"}
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE contact(username TEXT, nick_name TEXT, remark TEXT)")
+        conn.executemany("INSERT INTO contact VALUES (?, ?, ?)", [
+            ("wxid_a", "阿月🌙", "朋友 A"), ("wxid_b", "同名", "小明"),
+            ("wxid_c", "小明", "同名"), ("123@chatroom", "阿月🌙", "测试群"),
+            ("old_user", "O'Neil", None), ("wxid_d", "小杨", "小杨"),
+        ])
+        db._contact_conn.return_value = conn
+        names = ["阿月🌙", "朋友 A", "同名", "小明", "测试群", "小杨", "O'Neil", "old_user", "本人", "阿月"]
+        results = {r["name"]: r for r in lookup_owners(db, names)}
+        for name, expected in [("阿月🌙", "wxid_a"), ("朋友 A", "wxid_a"), ("小杨", "wxid_d"),
+                               ("O'Neil", "old_user"), ("old_user", "old_user"), ("本人", "wxid_self")]:
+            self.assertEqual(results[name]["id"], expected)
+        for name in ("同名", "小明"):
+            self.assertEqual(results[name], {"name": name, "status": "ambiguous"})
+        for name in ("测试群", "阿月"):
+            self.assertEqual(results[name]["status"], "missing")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+    def test_unavailable_contacts_never_grant_by_sender_name(self):
+        db = mock.Mock()
+        db._contact_conn.return_value = None
+        self.assertEqual(lookup_owners(db, ["小明"]), [{"name": "小明", "status": "unavailable"}])
+
     def test_preserve_standalone_mention_email_code_and_long_messages(self):
         body = "@小钟\u2005\nalice@example.org\n  print('wxid_a')\n" + "文字" * 5000
         self.assertEqual(clean_text("alice:\r\n" + body, "alice"), body)
@@ -137,9 +167,11 @@ class ListenerTest(TestCase):
             "wechatauto": SimpleNamespace(WeChatDB=lambda: db),
             "wechatauto.db": SimpleNamespace(Listener=lambda *a, **kw: listener),
         }
-        config = dict(bridge.CFG, 屏蔽=["bad"], 主人=["昵称-alice", "master"],
+        config = dict(bridge.CFG, 屏蔽=["bad"], 主人=["master"], 主人待查=["小林"],
                       日记=False, 点名别名=["闹钟"], 活跃群=[])
-        api = mock.Mock(return_value={"ok": True, "配置": config, "版本": "1.5.0"})
+        api = mock.Mock(side_effect=lambda path, *args: (
+            {"ok": True, "主人": ["master", "wxid_lin"]} if path.endswith("/bridge/owners")
+            else {"ok": True, "配置": config, "版本": "1.4.3"}))
         with (mock.patch.dict(sys.modules, modules),
               mock.patch.multiple(bridge, ALIASES=[], UIA_COMPAT=False, CFG={}, CFG_TS=0,
                                   ARGS=None, HOST_VERSION=(1, 2, 0), http_json=api),
@@ -154,10 +186,12 @@ class ListenerTest(TestCase):
             for msg in (row(2, "@小钟", sender_username="bad"), row(3, "@小钟"), row(3, "@小钟"),
                         row(4, "@小钟表"), row(5, "@闹钟 你好"), row(6, "@小钟", sender_username="me"),
                         row(7, "alice@example.org", username="alice"),
-                        row(8, "免点名", sender_username="master")):
+                        row(8, "免点名", sender_username="master"),
+                        row(9, "昵称绑定也免点名", sender_username="wxid_lin")):
                 callback(msg, listener)
             payloads = [call.args[1] for call in api.call_args_list]
-            self.assertEqual([p["atMe"] for p in payloads], [True, True, False, False])
+            self.assertEqual([p["atMe"] for p in payloads], [True, True, False, False, False])
+            self.assertEqual(payloads[4]["senderId"], "wxid_lin")
             self.assertIn("past", payloads[0]["text"])
             self.assertNotIn("blocked", payloads[0]["text"])
             self.assertNotIn("future", payloads[0]["text"])

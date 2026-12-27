@@ -9,6 +9,49 @@ from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 
+def lookup_owners(db, names):
+    """Resolve only configured names, never a nickname supplied by a message."""
+    names = list(dict.fromkeys(names))
+    if not names:
+        return []
+    conn = None
+    try:
+        me = getattr(db, "wxid", "")
+        own_names = set()
+        if isinstance(me, str) and me:
+            own_names.add(me)
+            try:
+                info = db.get_self_info() or {}
+                own_names.update(str(info.get(k) or "").strip() for k in ("nick_name", "remark"))
+            except Exception:
+                pass
+        conn = db._contact_conn()
+        if conn is None:
+            raise RuntimeError("contact database unavailable")
+        results = []
+        for name in names:
+            # Search both columns. get_nickname() may return only the remark.
+            rows = conn.execute(
+                "SELECT DISTINCT username FROM contact WHERE username = ? "
+                "OR trim(nick_name) = ? COLLATE BINARY OR trim(remark) = ? COLLATE BINARY",
+                (name, name, name),
+            ).fetchall()
+            ids = {row["username"] for row in rows if row["username"]
+                   and "@" not in row["username"] and row["username"] != "filehelper"}
+            if name in own_names:
+                ids.add(me)
+            if len(ids) == 1:
+                results.append({"name": name, "status": "unique", "id": ids.pop()})
+            else:
+                results.append({"name": name, "status": "ambiguous" if ids else "missing"})
+        return results
+    except Exception:
+        return [{"name": name, "status": "unavailable"} for name in names]
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def message_type(msg):
     kind = msg.get("type")
     if isinstance(kind, str) and kind and not kind.isdecimal():

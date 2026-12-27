@@ -50,7 +50,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from delivery import Stop, deliver, resolve, split_text
-from inbound import (FileHelperEchoes, RecentMessages, card_text, clean_text,
+from inbound import (FileHelperEchoes, RecentMessages, card_text, clean_text, lookup_owners,
                      mentioned, message_type, precedes, sticker_source, trusted_sticker_url)
 from wechat_desktop import WeChatDesktop
 
@@ -99,7 +99,19 @@ VISION_CACHE = os.path.join(os.path.dirname(INBOUND_DIR), "wechat-vision-cache.j
 HOST_VERSION = (1, 1, 0)
 
 
-def refresh_config():
+def sync_owners(db, config):
+    names = config.get("主人待查") or []
+    if not names:
+        return
+    result = http_json("/dsh-wechat-bridge/bridge/owners", {"results": lookup_owners(db, names)})
+    # Use only the host's persisted decision. A stale lookup cannot override a removal.
+    if result.get("ok") and isinstance(result.get("主人"), list):
+        config["主人"] = result["主人"]
+    else:
+        log("主人昵称未能同步，请检查宿主版本与配置")
+
+
+def refresh_config(db=None):
     """问宿主要一次配置。设置页改完不用重启桥接。"""
     global CFG, CFG_TS, HOST_VERSION
     r = http_json("/dsh-wechat-bridge/state")
@@ -109,17 +121,21 @@ def refresh_config():
         return False
     try:
         version = tuple(int(x) for x in str(r.get("版本") or "1.1.0").split("-")[0].split(".")[:3])
-        CFG = {
+        config = {
             "群上下文条数": max(0, min(50, int(c.get("群上下文条数") or 0))),
             "日记": bool(c.get("日记", True)),
             "日记目录": str(c.get("日记目录") or "").strip(),
             "主人": [str(x).strip() for x in (c.get("主人") or []) if str(x).strip()],
+            "主人待查": c.get("主人待查") or [],
             "屏蔽": [str(x).strip() for x in (c.get("屏蔽") or []) if str(x).strip()],
             "点名别名": [str(x).strip() for x in (c.get("点名别名") or []) if str(x).strip()],
             "活跃群": [str(x).strip() for x in (c.get("活跃群") or []) if str(x).strip()],
             "群回复间隔秒": max(0.0, float(c.get("群回复间隔秒") or 0)),
             "群每小时上限": max(0.0, float(c.get("群每小时上限") or 0)),
         }
+        if db is not None:
+            sync_owners(db, config)
+        CFG = config
         HOST_VERSION = version
         if not CFG_TS:
             log("DSH 在线，宿主 v%s" % r.get("版本"))
@@ -251,6 +267,8 @@ def main():
         log("  检查：微信登录了吗？微信 → 设置 → 文件管理 → 默认保存位置")
         return 2
     me = getattr(db, "wxid", "")
+    if not ARGS.test_image:
+        sync_owners(db, CFG)
     self_names = [me]
     try:
         info = db.get_self_info() or {}
@@ -955,7 +973,7 @@ def main():
     def config_loop():
         while True:
             time.sleep(30)
-            refresh_config()
+            refresh_config(db)
 
     threading.Thread(target=config_loop, daemon=True).start()
 

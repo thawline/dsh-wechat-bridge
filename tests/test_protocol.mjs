@@ -58,6 +58,7 @@ test('0.3 仅收发接口可凭令牌访问，管理与人工确认仍需桌面�
     assert.equal((await call(path, {}, token())).status, 401)
   }
   assert.equal((await call('send', { 聊天: '甲', 文本: 'hi' })).status, 401)
+  assert.equal((await call('bridge/owners', { results: [] })).status, 401)
   assert.equal((await call('save')).status, 405)
   const small = await json('state', undefined, token())
   assert.ok(small.ok)
@@ -126,15 +127,23 @@ test('过期的批准和认领不能用，恢复后没有积压重放', async t 
 
 test('真实 Python 请求可读配置并领取和确认模拟任务', { skip: !process.env.BRIDGE_TEST_PYTHON }, async () => {
   const py = process.env.BRIDGE_TEST_PYTHON
-  await write({ 点名别名: '小钟，闹钟', 活跃群: 'a@chatroom', 解释器: py })
+  await write({ 点名别名: '小钟，闹钟', 活跃群: 'a@chatroom', 主人: '月月,林老师,wxid_admin', 解释器: py })
   const probe = await json('bridge/doctor', {})
   assert.ok(probe.ok && probe.checks.some(([name]) => name.includes('zstandard')))
   await send('中文\n🌹')
   const script = `
 import wechat_bridge as w
+import sqlite3
+from types import SimpleNamespace
 w.log = lambda *a: None
 w.parse_args()
-assert w.refresh_config()
+conn = sqlite3.connect(':memory:')
+conn.row_factory = sqlite3.Row
+conn.execute("CREATE TABLE contact(username TEXT, nick_name TEXT, remark TEXT)")
+conn.executemany("INSERT INTO contact VALUES (?, ?, ?)", [
+    ('wxid_moon', '月月', '月的备注'), ('wxid_b', '林老师', ''), ('wxid_c', '别名', '林老师')])
+assert w.refresh_config(SimpleNamespace(_contact_conn=lambda: conn))
+assert w.CFG['主人'] == ['wxid_moon', 'wxid_admin']
 assert w.CFG['点名别名'] == ['小钟','闹钟']
 assert w.CFG['活跃群'] == ['a@chatroom']
 get = lambda path, body=None: w.http_json('/dsh-wechat-bridge/' + path, body)
@@ -149,5 +158,9 @@ assert '401' in get('state')['说']
     cwd: fileURLToPath(new URL('../bridge/', import.meta.url)),
     env: { ...process.env, DSH_BRIDGE_TOKEN: '' }, timeout: 15000, windowsHide: true,
   })
+  const ownerState = (await state()).主人识别
+  assert.equal(ownerState[0].id, 'wxid_moon')
+  assert.match(ownerState[1].状态, /重名/)
+  assert.deepEqual((await json('state', undefined, token())).配置.主人待查, ['林老师'])
   assert.equal((await state()).待发队列, 0)
 })

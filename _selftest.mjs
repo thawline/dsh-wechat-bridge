@@ -354,4 +354,23 @@ const 已取 = await 取一()
 await 块.execute({ action: 'add', who: 外人.senderId })
 断言('已领取后被屏蔽的联系人不会继续获批', 已取 && !(await 路由('outbox/allow', { id: 已取.id })).ok)
 
+// 昵称和备注经本机通讯录解析后按 ID 授权，名称本身不是凭据。
+await 路由('save', { 屏蔽: [], 主人: '小林，wxid_master', 入站白名单: ['wxid_other'] })
+const 林 = { ...外人, chat: '林的备注', sender: '小林', senderId: 'wxid_lin', chatId: 'wxid_lin' }
+断言('未核对昵称前不能绕过白名单', !(await 路由('receive', 林)).ok)
+const 绑定昵称 = id => 路由('bridge/owners', { results: [{ name: '小林', status: 'unique', id }] })
+断言('群 ID 不能绑定主人', !(await 绑定昵称('123@chatroom')).主人.includes('123@chatroom'))
+断言('昵称和直接填写的 ID 可以混用', (await 绑定昵称(林.senderId)).主人.join() === 'wxid_lin,wxid_master')
+断言('同名联系人不能覆盖已绑定账号', !(await 绑定昵称('wxid_fake')).主人.includes('wxid_fake'))
+await 路由('save', { 主人绑定: [] })
+断言('修改昵称后仍以原账号进入', (await 路由('receive', { ...林, sender: '改名后' })).ok)
+开始(20)
+断言('昵称绑定的主人可以使用工具', 收到的.at(-1).m.source.fromMaster && !工具受限())
+结束(20, '已核实')
+await 确认(await 取一())
+断言('同名的其他账号不能冒充主人', !(await 路由('receive', { ...林, senderId: 'wxid_fake' })).ok)
+await 路由('save', { 主人: [] })
+断言('删除名称同时解除绑定', !读配置().主人绑定.length && !(await 路由('receive', 林)).ok)
+断言('过期匹配结果不会恢复权限', !(await 绑定昵称(林.senderId)).主人.length)
+
 console.log('\n日志尾巴：\n' + 屏.日志.slice(-4).join('\n'))
