@@ -29,6 +29,7 @@ const agent表 = new Map()
 const 工具闸 = new Map()
 let 控制器
 let 旧唤醒次数 = 0
+let 读取工作区 = () => undefined
 
 const 造agent = (id) => ({
   session: { id },
@@ -42,7 +43,8 @@ const ctx = {
       ? { list: () => 会话, flush: async () => {} }
       : n === 'sessionTitle'
         ? { get: (s) => 标题表.get(s.id) }
-        : n === 'sessionController' ? 控制器 : undefined,
+        : n === 'workspaceRegistry' ? 读取工作区()
+          : n === 'sessionController' ? 控制器 : undefined,
   agents: {
     get: (id) => agent表.get(id),
     resume: async ({ resumeSessionId }) => {
@@ -61,9 +63,15 @@ const ctx = {
   tools: { register: (t) => 工具.push(t) },
 }
 
+// 宿主只在全部必需服务就绪后执行 apply。模拟没有 timer 和工作区登记的版本。
+const 宿主服务 = new Set(['agents', 'sessions', 'sessionTitle', 'webServer', 'tools'])
+const 缺少服务 = inject.filter((key) => !宿主服务.has(key))
+if (缺少服务.length) throw new Error('无法启用插件，缺少服务 ' + 缺少服务.join(', '))
 const 屏 = apply(new Proxy(ctx, {
   get(target, key) {
-    if (key === 'tools' && !inject.includes(key)) throw new Error('cannot get property "tools" without inject')
+    if ((key === 'tools' || key === 'workspaceRegistry') && !inject.includes(key)) {
+      throw new Error('cannot get property "' + key + '" without inject')
+    }
     return target[key]
   },
 }))
@@ -96,6 +104,14 @@ const 断言 = (名, 条件, 细节) => {
 const 概 = await 屏.概况()
 断言(`版本 ${期望版本}`, 概.版本 === 期望版本, 概.版本)
 断言('最近聊天是数组', Array.isArray(概.最近聊天) && 概.最近聊天.length === 0, 概.最近聊天)
+断言('没有工作区服务仍能列出会话和标题', JSON.stringify(概.活着的会话) === JSON.stringify(会话), 概.活着的会话)
+读取工作区 = () => ({ archivedSessionIds: new Set(['session-bbb']) })
+const 未归档 = (await 屏.概况()).活着的会话
+断言('工作区服务上线后过滤已归档会话', 未归档.length === 1 && 未归档[0].id === 'session-aaa', 未归档)
+读取工作区 = () => { throw new Error('工作区服务暂不可用') }
+const 回退 = (await 屏.概况()).活着的会话
+断言('工作区读取失败仍能列出会话', 回退.length === 会话.length, 回退)
+读取工作区 = () => undefined
 
 // 3 半截绑定行不收
 const 存1 = await 调('/dsh-wechat-bridge/save', { 绑定: [{ 聊天: '', 会话: 'session-aaa' }] })
